@@ -1,0 +1,10 @@
+[widget]
+; Normally you do NOT need this file: right-click the tray icon and choose
+; "调整组件位置…" to drag X/Y sliders, then click 保存. The widget writes the
+; position here automatically, and 复位到任务栏 removes x/y again.
+;
+; To set it by hand, copy this file to widget.ini in the install folder
+; (%LOCALAPPDATA%\MiFitnessTaskbarWidget) and set both values in logical pixels.
+; Both x and y must be present; otherwise the taskbar default is used.
+; x = 1200
+; y = 900
