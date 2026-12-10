@@ -39,8 +39,8 @@ from mi_fitness_mcp.storage import Database
 
 
 def _patch_step_source_dedup() -> None:
-    """Xiaomi cloud reports steps twice per day: once from the watch (sid is a
-    numeric device id) and once from the phone app (sid starts with 'hlth.gen_').
+    """Xiaomi cloud reports steps/calories twice per day: once from the watch
+    (sid is a numeric device id) and once from the phone app (sid 'hlth.gen_').
     Upstream sums every source, nearly doubling the count. Keep only the watch
     source per day (fall back to phone data if no watch rows exist that day)."""
     original = MiFitnessCloudAdapter._fetch_key
@@ -49,7 +49,7 @@ def _patch_step_source_dedup() -> None:
 
     async def _fetch_key_dedup(self, key, start_date, end_date, region=None):
         rows = await original(self, key, start_date, end_date, region)
-        if key != "steps" or not rows:
+        if key not in ("steps", "calories") or not rows:
             return rows
         by_day = defaultdict(lambda: defaultdict(list))
         for row in rows:
@@ -73,7 +73,7 @@ _patch_step_source_dedup()
 HR_INTERVAL = 10          # seconds
 STEP_INTERVAL = 10        # seconds
 SLEEP_INTERVAL = 600      # seconds — sleep updates once a day, no need to poll fast
-WINDOW_W, WINDOW_H = 150, 40
+WINDOW_W, WINDOW_H = 196, 40
 X_RATIO = 0.66            # default: left of the tray icons on most screens
 TASKBAR_GAP = 0
 MUTEX_NAME = "MiFitnessTaskbarWidgetSingleInstance"
@@ -83,6 +83,7 @@ _mutex_handle = None   # keep alive for the process lifetime
 HEART_COLOR = QColor(232, 3, 82)      # #E80352
 STEP_COLOR = QColor(61, 220, 151)     # mint green
 SLEEP_COLOR = QColor(132, 75, 233)    # purple
+KCAL_COLOR = QColor(255, 159, 26)     # orange
 
 
 def is_fullscreen_active() -> bool:
@@ -180,7 +181,7 @@ def clear_position() -> None:
 
 
 class Poller(QThread):
-    updated = Signal(int, int, int, str, str)   # bpm, steps, sleep_min, sample time, last sync time
+    updated = Signal(int, int, int, int, str, str)   # bpm, steps, kcal, sleep_min, sample time, last sync time
     failed = Signal(str)
 
     def __init__(self, parent=None):
@@ -291,8 +292,8 @@ class Poller(QThread):
                 "WHERE user_id=? ORDER BY timestamp DESC LIMIT 1",
                 (self.user_id,),
             ).fetchone()
-            steps = con.execute(
-                "SELECT steps FROM daily_activity WHERE user_id=? AND date=?",
+            activity = con.execute(
+                "SELECT steps, active_kcal FROM daily_activity WHERE user_id=? AND date=?",
                 (self.user_id, today_str()),
             ).fetchone()
             sleep = con.execute(
@@ -304,7 +305,8 @@ class Poller(QThread):
             con.close()
         self.updated.emit(
             int(hr[0]) if hr else 0,
-            int(steps[0]) if steps else 0,
+            int(activity[0]) if activity else 0,
+            int(activity[1]) if activity and activity[1] is not None else 0,
             int(sleep[0]) if sleep else 0,
             str(hr[1])[11:16] if hr else "--:--",
             datetime.now().strftime("%H:%M:%S"),
@@ -329,7 +331,7 @@ class Bubble(QWidget):
         self._custom_pos = load_position()
         self._user_hidden = False
         self._hidden_by_fullscreen = False
-        self.set_values(0, 0, 0, "--:--", "--:--:--")
+        self.set_values(0, 0, 0, 0, "--:--", "--:--:--")
         self.apply_position()
         self.keepawake = QTimer(self)
         # Only re-assert the z-order here. Re-applying move() every tick would
@@ -433,8 +435,8 @@ class Bubble(QWidget):
         clear_position()
         self.apply_position()
 
-    def set_values(self, bpm: int, steps: int, sleep_min: int, hr_time: str, synced: str) -> None:
-        self._bpm, self._steps, self._sleep = bpm, steps, sleep_min
+    def set_values(self, bpm: int, steps: int, kcal: int, sleep_min: int, hr_time: str, synced: str) -> None:
+        self._bpm, self._steps, self._kcal, self._sleep = bpm, steps, kcal, sleep_min
         self._hr_time, self._synced = hr_time, synced
         self.update()
 
@@ -456,19 +458,21 @@ class Bubble(QWidget):
         p.drawRoundedRect(self.rect().adjusted(1, 2, -1, -2), 12, 12)
 
         p.setBrush(QColor(255, 255, 255, 55))
-        for divider_x in (51, 98):
+        for divider_x in (48, 95, 142):
             p.drawRect(QRectF(divider_x, 11, 1, 18))
 
         icon_top, text_top = 7, 19
-        draw_pixel_icon(p, "heart", 28, icon_top, HEART_COLOR)
-        draw_pixel_icon(p, "step", 75, icon_top, STEP_COLOR)
-        draw_pixel_icon(p, "moon", 121, icon_top, SLEEP_COLOR)
+        draw_pixel_icon(p, "heart", 25, icon_top, HEART_COLOR)
+        draw_pixel_icon(p, "step", 72, icon_top, STEP_COLOR)
+        draw_pixel_icon(p, "flame", 119, icon_top, KCAL_COLOR)
+        draw_pixel_icon(p, "moon", 166, icon_top, SLEEP_COLOR)
 
         h, m = divmod(self._sleep, 60)
         sleep_text = f"{h}h{m:02d}" if self._sleep else "--"
-        draw_metric_text(p, str(self._bpm) if self._bpm else "--", 28, text_top, HEART_COLOR, w=6)
-        draw_metric_text(p, str(self._steps) if self._steps else "--", 75, text_top, STEP_COLOR, w=6)
-        draw_metric_text(p, sleep_text, 121, text_top, SLEEP_COLOR, w=6)
+        draw_metric_text(p, str(self._bpm) if self._bpm else "--", 25, text_top, HEART_COLOR, w=6)
+        draw_metric_text(p, str(self._steps) if self._steps else "--", 72, text_top, STEP_COLOR, w=6)
+        draw_metric_text(p, str(self._kcal) if self._kcal else "--", 119, text_top, KCAL_COLOR, w=6)
+        draw_metric_text(p, sleep_text, 166, text_top, SLEEP_COLOR, w=6)
         p.end()
 
 
@@ -620,6 +624,7 @@ PIXEL_ICONS = {
     "heart": (".##.##.", "#######", "#######", ".#####.", "..###..", "...#..."),
     "step": ("..##...", ".####..", ".####..", ".###...", ".###...", ".##....", ".##...."),
     "moon": ("..###..", ".##....", ".##....", ".##....", ".##....", ".##....", "..###.."),
+    "flame": ("...#...", "..###..", "..###..", ".#####.", ".#####.", "#######", "..###.."),
 }
 
 
