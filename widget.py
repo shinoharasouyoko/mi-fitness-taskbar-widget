@@ -13,6 +13,7 @@ import asyncio
 import configparser
 import ctypes
 import sqlite3
+from collections import defaultdict
 import sys
 import time
 import win32api
@@ -35,6 +36,39 @@ from mi_fitness_mcp.auth import load_mi_fitness_token
 from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.services.sync_service import SyncService
 from mi_fitness_mcp.storage import Database
+
+
+def _patch_step_source_dedup() -> None:
+    """Xiaomi cloud reports steps twice per day: once from the watch (sid is a
+    numeric device id) and once from the phone app (sid starts with 'hlth.gen_').
+    Upstream sums every source, nearly doubling the count. Keep only the watch
+    source per day (fall back to phone data if no watch rows exist that day)."""
+    original = MiFitnessCloudAdapter._fetch_key
+    if getattr(original, "_step_dedup", False):
+        return
+
+    async def _fetch_key_dedup(self, key, start_date, end_date, region=None):
+        rows = await original(self, key, start_date, end_date, region)
+        if key != "steps" or not rows:
+            return rows
+        by_day = defaultdict(lambda: defaultdict(list))
+        for row in rows:
+            day = self._record_datetime(row).strftime("%Y-%m-%d")
+            sid = str(row.get("sid") or "unknown")
+            by_day[day][sid].append(row)
+        kept = []
+        for _day, sources in by_day.items():
+            hardware = {sid: rs for sid, rs in sources.items() if sid.isdigit()}
+            chosen = hardware if hardware else sources
+            for rs in chosen.values():
+                kept.extend(rs)
+        return kept
+
+    _fetch_key_dedup._step_dedup = True
+    MiFitnessCloudAdapter._fetch_key = _fetch_key_dedup
+
+
+_patch_step_source_dedup()
 
 HR_INTERVAL = 10          # seconds
 STEP_INTERVAL = 10        # seconds
