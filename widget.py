@@ -1,19 +1,12 @@
-"""Mi Fitness taskbar widget: heart rate + steps + sleep, always on top, mouse-transparent.
-
-Heart rate and steps are synced from Xiaomi cloud every 10 seconds; sleep every
-10 minutes. The watch's own upload cadence is the real upper bound on freshness.
-All data stays local; credentials are read from the OS keyring.
-
-No account IDs, tokens or personal paths are bundled with this source file.
-"""
+"""Mi Fitness widget for Windows. Watch-only cloud data and direct BLE heart rate."""
 
 from __future__ import annotations
 
 import asyncio
 import configparser
 import ctypes
-import sqlite3
-from collections import defaultdict
+import re
+from contextlib import suppress
 import sys
 import time
 import win32api
@@ -21,7 +14,7 @@ import win32con
 import win32event
 import winerror
 import win32gui
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, QThread, Qt, Signal
@@ -34,45 +27,9 @@ from PySide6.QtWidgets import (
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.auth import load_mi_fitness_token
 from mi_fitness_mcp.config import load_config
-from mi_fitness_mcp.services.sync_service import SyncService
-from mi_fitness_mcp.storage import Database
+from watch_data import Metrics, aggregate, read_hr
 
 
-def _patch_step_source_dedup() -> None:
-    """Xiaomi cloud reports steps/calories twice per day: once from the watch
-    (sid is a numeric device id) and once from the phone app (sid 'hlth.gen_').
-    Upstream sums every source, nearly doubling the count. Keep only the watch
-    source per day (fall back to phone data if no watch rows exist that day)."""
-    original = MiFitnessCloudAdapter._fetch_key
-    if getattr(original, "_step_dedup", False):
-        return
-
-    async def _fetch_key_dedup(self, key, start_date, end_date, region=None):
-        rows = await original(self, key, start_date, end_date, region)
-        if key not in ("steps", "calories") or not rows:
-            return rows
-        by_day = defaultdict(lambda: defaultdict(list))
-        for row in rows:
-            day = self._record_datetime(row).strftime("%Y-%m-%d")
-            sid = str(row.get("sid") or "unknown")
-            by_day[day][sid].append(row)
-        kept = []
-        for _day, sources in by_day.items():
-            hardware = {sid: rs for sid, rs in sources.items() if sid.isdigit()}
-            chosen = hardware if hardware else sources
-            for rs in chosen.values():
-                kept.extend(rs)
-        return kept
-
-    _fetch_key_dedup._step_dedup = True
-    MiFitnessCloudAdapter._fetch_key = _fetch_key_dedup
-
-
-_patch_step_source_dedup()
-
-HR_INTERVAL = 10          # seconds
-STEP_INTERVAL = 10        # seconds
-SLEEP_INTERVAL = 600      # seconds — sleep updates once a day, no need to poll fast
 WINDOW_W, WINDOW_H = 196, 40
 X_RATIO = 0.66            # default: left of the tray icons on most screens
 TASKBAR_GAP = 0
@@ -84,6 +41,8 @@ HEART_COLOR = QColor(232, 3, 82)      # #E80352
 STEP_COLOR = QColor(61, 220, 151)     # mint green
 SLEEP_COLOR = QColor(132, 75, 233)    # purple
 KCAL_COLOR = QColor(255, 159, 26)     # orange
+LIVE_DOT = QColor(115, 185, 154, 160)
+CLOUD_DOT = QColor(195, 155, 103, 155)
 
 
 def is_fullscreen_active() -> bool:
@@ -120,15 +79,11 @@ def is_fullscreen_active() -> bool:
     return False
 
 
-def today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
-
-
 def load_position() -> tuple[int, int] | None:
     """Saved (x, y) in logical pixels, or None to fall back to the taskbar."""
     if not INI_PATH.exists():
         return None
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(INI_PATH, encoding="utf-8")
         if not parser.has_section("widget"):
@@ -141,11 +96,11 @@ def load_position() -> tuple[int, int] | None:
 
 
 def save_position(x: int, y: int) -> None:
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(INI_PATH, encoding="utf-8")
     except (configparser.Error, OSError):
-        parser = configparser.ConfigParser()
+        parser = configparser.ConfigParser(interpolation=None)
     if not parser.has_section("widget"):
         parser.add_section("widget")
     parser.set("widget", "x", str(int(x)))
@@ -159,7 +114,7 @@ def save_position(x: int, y: int) -> None:
 
 def clear_position() -> None:
     """Drop x/y so the widget returns to its taskbar default on next launch."""
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(INI_PATH, encoding="utf-8")
     except (configparser.Error, OSError):
@@ -181,140 +136,196 @@ def clear_position() -> None:
 
 
 class Poller(QThread):
-    updated = Signal(int, int, int, int, str, str)   # bpm, steps, kcal, sleep_min, sample time, last sync time
-    failed = Signal(str)
+    updated = Signal(object, float)
+    status = Signal(str)
+    radio = Signal(str)
+    pulse = Signal(int, float)
+    found = Signal(object)
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._stop = False
-        self._refresh_request = False
-        self._last_manual = 0.0
-        self.loop = None
-        self.user_id = ""
-        self.db_path = ""
-        self.service = None
-        self.adapter = None
+    def __init__(self, name=""):
+        super().__init__()
+        self.name = name
+        self.loop = self.task = None
+        self.stopping = False
 
-    def request_refresh(self) -> None:
-        """Called from the UI thread when the bubble is clicked."""
-        self._refresh_request = True
+    def request_refresh(self):
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.refresh.set)
 
-    def stop(self) -> None:
-        self._stop = True
-        self.wait(4000)
+    def select(self, name):
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self._change, name)
 
-    def _bootstrap_with_retry(self) -> bool:
-        """Retry every 30 s while credentials are missing, so a QR login after
-        install is picked up without restarting the widget."""
-        while not self._stop:
-            try:
-                self.loop.run_until_complete(self._bootstrap())
-                return True
-            except Exception as exc:
-                self.failed.emit(str(exc))
-                for _ in range(150):   # 30 s in 200 ms slices
-                    if self._stop:
-                        return False
-                    self.msleep(200)
-        return False
+    def _change(self, name):
+        self.name = name
+        self.bluetooth.cancel()
 
-    def run(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
+    def stop(self):
+        self.stopping = True
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.task.cancel)
+        self.wait()
+
+    def run(self):
         try:
-            if not self._bootstrap_with_retry():
-                return
-            self._emit_values()
-            next_hr = 0.0
-            next_steps = 0.0
-            next_sleep = 0.0
-            while not self._stop:
-                now = time.monotonic()
-                if self._refresh_request:
-                    self._refresh_request = False
-                    # Throttle manual clicks so rapid tapping cannot hammer Xiaomi cloud.
-                    if now - self._last_manual >= 2.0:
-                        self._last_manual = now
-                        for data_type in ("heart_rate", "daily_activity"):
-                            self._sync(data_type)
-                        next_hr = time.monotonic() + HR_INTERVAL
-                        next_steps = next_hr
-                if now >= next_hr:
-                    self._sync("heart_rate")
-                    next_hr = time.monotonic() + HR_INTERVAL
-                if now >= next_steps:
-                    self._sync("daily_activity")
-                    next_steps = time.monotonic() + STEP_INTERVAL
-                if now >= next_sleep:
-                    self._sync("sleep")
-                    next_sleep = time.monotonic() + SLEEP_INTERVAL
-                self.msleep(200)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-        finally:
-            if self.adapter is not None:
+            asyncio.run(self._main())
+        except asyncio.CancelledError:
+            pass
+
+    async def _main(self):
+        self.refresh = asyncio.Event()
+        self.task = asyncio.current_task()
+        self.loop = asyncio.get_running_loop()
+        if self.stopping:
+            return
+        self.bluetooth = asyncio.create_task(self._listen(self.name))
+        cloud = asyncio.create_task(self._cloud())
+        try:
+            while True:
                 try:
-                    self.loop.run_until_complete(self.adapter.close())
-                except Exception:
-                    pass
-            self.loop.close()
-
-    async def _bootstrap(self) -> None:
-        uid, token = load_mi_fitness_token()
-        if not uid or not token:
-            raise RuntimeError("未找到小米账号凭据，请先双击 login.bat 扫码登录一次")
-        config = load_config()
-        self.user_id = uid
-        self.db_path = str(config.database_path)
-        db = Database(config.database_path)
-        self.adapter = MiFitnessCloudAdapter(
-            user_id=uid, pass_token=token, region=config.region
-        )
-        if not await self.adapter.connect():
-            raise RuntimeError(f"连接小米云失败：{self.adapter.last_error}")
-        self.service = SyncService(self.adapter, db, default_lookback_days=30)
-
-    def _sync(self, data_type: str) -> None:
-        try:
-            today = today_str()
-            self.loop.run_until_complete(
-                self.service.sync_data_type(data_type, today, today)
-            )
-            self._emit_values()
-        except Exception as exc:
-            self.failed.emit(f"{data_type}: {exc}")
-
-    def _emit_values(self) -> None:
-        con = sqlite3.connect(self.db_path)
-        try:
-            hr = con.execute(
-                "SELECT bpm, timestamp FROM heart_rate_samples "
-                "WHERE user_id=? ORDER BY timestamp DESC LIMIT 1",
-                (self.user_id,),
-            ).fetchone()
-            activity = con.execute(
-                "SELECT steps, active_kcal FROM daily_activity WHERE user_id=? AND date=?",
-                (self.user_id, today_str()),
-            ).fetchone()
-            sleep = con.execute(
-                "SELECT duration_minutes FROM sleep_sessions "
-                "WHERE user_id=? AND is_nap=0 ORDER BY end_at DESC LIMIT 1",
-                (self.user_id,),
-            ).fetchone()
+                    await asyncio.shield(self.bluetooth)
+                except asyncio.CancelledError:
+                    if self.task.cancelling():
+                        raise
+                self.pulse.emit(0, time.perf_counter())
+                self.bluetooth = asyncio.create_task(self._listen(self.name))
         finally:
-            con.close()
-        self.updated.emit(
-            int(hr[0]) if hr else 0,
-            int(activity[0]) if activity else 0,
-            int(activity[1]) if activity and activity[1] is not None else 0,
-            int(sleep[0]) if sleep else 0,
-            str(hr[1])[11:16] if hr else "--:--",
-            datetime.now().strftime("%H:%M:%S"),
-        )
+            self.bluetooth.cancel()
+            cloud.cancel()
+            await asyncio.gather(self.bluetooth, cloud, return_exceptions=True)
+
+    async def _listen(self, target):
+        try:
+            from bleak import BleakClient, BleakScanner
+            from bleak.uuids import normalize_uuid_16
+        except ImportError:
+            self.radio.emit("缺少蓝牙依赖 bleak")
+            await asyncio.Future()
+
+        if target == "off":
+            self.radio.emit("心率广播已关闭")
+            await asyncio.Future()
+        while True:
+            try:
+                self.radio.emit("寻找 " + target if target else "请在托盘选择手表")
+                devices = await BleakScanner.discover(timeout=4, return_adv=True)
+                matches = {}
+                for device, adv in devices.values():
+                    name = (adv.local_name or device.name or "").strip()
+                    if name and name.isprintable() and (re.search(r"watch\s*s5", name, re.I)
+                                 or normalize_uuid_16(0x180D) in adv.service_uuids):
+                        matches.setdefault(name, []).append(device)
+                self.found.emit(sorted(n for n in matches if len(matches[n]) == 1))
+                if not target or len(matches.get(target, [])) != 1:
+                    if target and target in matches:
+                        self.radio.emit("发现多块同名手表，未连接")
+                    await asyncio.sleep(10 if target else 26)
+                    continue
+                self.radio.emit("正在连接 " + target)
+                disconnected = asyncio.Event()
+                async with BleakClient(matches[target][0], timeout=10,
+                                       disconnected_callback=lambda _, e=disconnected: e.set()) as client:
+                    last = time.monotonic()
+
+                    def receive(_, data, closed=disconnected):
+                        nonlocal last
+                        stamp = time.perf_counter()
+                        bpm = read_hr(data)
+                        if bpm and not closed.is_set():
+                            last = time.monotonic()
+                            self.pulse.emit(bpm, stamp)
+
+                    await client.start_notify(normalize_uuid_16(0x2A37), receive)
+                    self.radio.emit("已连接 " + target)
+                    try:
+                        while time.monotonic() - last < 15:
+                            try:
+                                await asyncio.wait_for(disconnected.wait(), 3)
+                                break
+                            except TimeoutError:
+                                pass
+                    finally:
+                        disconnected.set()
+                        self.pulse.emit(0, time.perf_counter())
+            except Exception as exc:
+                self.radio.emit("蓝牙重试中 " + type(exc).__name__)
+            await asyncio.sleep(5)
+
+    async def _cloud(self):
+        delay = 5
+        while True:
+            adapter = None
+            try:
+                uid, token = await asyncio.to_thread(load_mi_fitness_token)
+                if not uid or not token:
+                    self.status.emit("请运行 login.bat 登录")
+                    await asyncio.sleep(30)
+                    continue
+                adapter = MiFitnessCloudAdapter(user_id=uid, pass_token=token,
+                                                region=load_config().region)
+                if not await adapter.connect():
+                    raise ConnectionError
+                delay = 5
+                records = {}
+                due = {}
+                day = None
+                while True:
+                    manual = self.refresh.is_set()
+                    self.refresh.clear()
+                    now = datetime.now().date()
+                    if day != now:
+                        records.clear()
+                        due.clear()
+                        day = now
+                    start = time.monotonic()
+                    intervals = {"steps": 10, "calories": 10, "heart_rate": 10,
+                                 "single_heart_rate": 60, "sleep": 120}
+                    keys = [k for k in intervals if manual or start >= due.get(k, 0)]
+                    # Use the preceding day too. The cloud can omit its first time bucket.
+                    since = (day - timedelta(days=1)).isoformat()
+                    with adapter.bypass_cache():
+                        results = await asyncio.gather(
+                            *(adapter._fetch_key(k, since, day.isoformat()) for k in keys),
+                            return_exceptions=True)
+                    received = time.perf_counter()
+                    if datetime.now().date() != day:
+                        continue
+                    failed = []
+                    for key, rows in zip(keys, results):
+                        if isinstance(rows, Exception):
+                            failed.append(key)
+                        else:
+                            records[key] = rows
+                            due[key] = start + intervals[key]
+                    if len(failed) < len(keys):
+                        self.updated.emit(aggregate(records, time.time()), received)
+                    if failed:
+                        self.status.emit("部分数据同步失败，稍后重试")
+                        if not adapter.is_connected():
+                            break
+                        deadline = time.monotonic() + 30
+                    else:
+                        self.status.emit("")
+                        deadline = min(due.values())
+                    await asyncio.sleep(max(0, 2 - (time.monotonic() - start)))
+                    try:
+                        await asyncio.wait_for(self.refresh.wait(),
+                                               max(0.05, deadline - time.monotonic()))
+                    except TimeoutError:
+                        pass
+            except Exception as exc:
+                self.status.emit("云同步失败，重试中 " + type(exc).__name__)
+                await asyncio.sleep(delay)
+                delay = min(120, delay * 2)
+            finally:
+                if adapter:
+                    with suppress(Exception):
+                        await adapter.close()
 
 
 class Bubble(QWidget):
     clicked = Signal()
+    tooltip = Signal(str)
 
     def __init__(self):
         super().__init__(
@@ -331,7 +342,13 @@ class Bubble(QWidget):
         self._custom_pos = load_position()
         self._user_hidden = False
         self._hidden_by_fullscreen = False
-        self.set_values(0, 0, 0, 0, "--:--", "--:--:--")
+        self.metrics = Metrics(datetime.now().date())
+        self.live = self.last_pulse = self.live_wall = 0
+        self.display = self.pending = self.paint_ms = None
+        self.tip = self.problem = ""
+        self.checked = "--:--:--"
+        self.radio_status = "蓝牙准备中"
+        self.update_display()
         self.apply_position()
         self.keepawake = QTimer(self)
         # Only re-assert the z-order here. Re-applying move() every tick would
@@ -350,9 +367,9 @@ class Bubble(QWidget):
         self.clickcheck = QTimer(self)
         self.clickcheck.timeout.connect(self.check_click)
         self.clickcheck.start(80)
-        self.repaint_timer = QTimer(self)
-        self.repaint_timer.timeout.connect(self.update)
-        self.repaint_timer.start(200)
+        self.age_check = QTimer(self)
+        self.age_check.timeout.connect(self.update_display)
+        self.age_check.start(1000)
 
     def check_click(self) -> None:
         """Emit clicked when a left-click lands inside the transparent bubble area."""
@@ -371,6 +388,7 @@ class Bubble(QWidget):
                 # A click passes through to the taskbar, which may repaint over
                 # us; force ourselves back on top shortly after.
                 QTimer.singleShot(400, self.ensure_topmost)
+                QTimer.singleShot(550, self.update)
             self._was_down = down
         except Exception:
             pass
@@ -435,10 +453,60 @@ class Bubble(QWidget):
         clear_position()
         self.apply_position()
 
-    def set_values(self, bpm: int, steps: int, kcal: int, sleep_min: int, hr_time: str, synced: str) -> None:
-        self._bpm, self._steps, self._kcal, self._sleep = bpm, steps, kcal, sleep_min
-        self._hr_time, self._synced = hr_time, synced
-        self.update()
+    def set_values(self, values, received):
+        self.metrics = values
+        self.checked = datetime.now().strftime("%H:%M:%S")
+        self.update_display(received)
+
+    def on_heart(self, bpm, received):
+        self.live = bpm
+        self.last_pulse = received
+        self.live_wall = time.time()
+        self.update_display(received)
+
+    def update_display(self, received=None):
+        now = time.time()
+        today = datetime.fromtimestamp(now).date()
+        m = self.metrics if self.metrics.day == today else Metrics(today)
+        direct = (self.live and 0 <= time.perf_counter() - self.last_pulse < 8
+                  and 0 <= now - self.live_wall < 8)
+        cloud_hr = m.bpm if 0 <= now - m.hr_at < 900 else None
+        display = (self.live if direct else cloud_hr, m.steps, m.kcal, m.minutes,
+                   bool(direct), bool(self.problem), bool(m.steps_at and now-m.steps_at > 900),
+                   bool(m.kcal_at and now-m.kcal_at > 900))
+        if self.display != display:
+            self.display = display
+            (self._bpm, self._steps, self._kcal, self._sleep,
+             self.direct, self.offline, self.steps_old, self.kcal_old) = display
+            self.pending = received
+            self.update()
+
+        def label(ts):
+            return datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "暂无"
+
+        hr = "蓝牙直连" if direct else "云端 " + label(m.hr_at)
+        if m.bpm and not direct and not cloud_hr:
+            hr += " 已过期"
+        if m.ambiguous:
+            detail = "发现多个设备，已暂停云端显示"
+        elif m.phone_only:
+            detail = "仅收到手机活动，等待手表同步"
+        else:
+            detail = f"步数 {label(m.steps_at)}  活动千卡 {label(m.kcal_at)}"
+        lines = [f"心率 {hr}", detail, f"睡眠含午睡 {label(m.sleep_at)}",
+                 self.problem or f"上次查云端 {self.checked}", self.radio_status]
+        tip = "\n".join(lines)
+        if tip != self.tip:
+            self.tip = tip
+            self.tooltip.emit(tip)
+
+    def on_status(self, problem):
+        self.problem = problem
+        self.update_display()
+
+    def on_radio(self, status):
+        self.radio_status = status
+        self.update_display()
 
     def toggle(self) -> None:
         if self.isVisible():
@@ -467,13 +535,24 @@ class Bubble(QWidget):
         draw_pixel_icon(p, "flame", 119, icon_top, KCAL_COLOR)
         draw_pixel_icon(p, "moon", 166, icon_top, SLEEP_COLOR)
 
-        h, m = divmod(self._sleep, 60)
+        # Mint marks live BLE. Amber flags cloud heart rate, delayed data or errors.
+        for x, colour in ((35, LIVE_DOT if self.direct else CLOUD_DOT if self._bpm else None),
+                          (82, CLOUD_DOT if self.steps_old else None),
+                          (129, CLOUD_DOT if self.kcal_old else None),
+                          (176, CLOUD_DOT if self.offline else None)):
+            if colour:
+                p.setBrush(colour)
+                p.drawEllipse(QPointF(x, 11), 1.75, 1.75)
+        h, m = divmod(self._sleep or 0, 60)
         sleep_text = f"{h}h{m:02d}" if self._sleep else "--"
         draw_metric_text(p, str(self._bpm) if self._bpm else "--", 25, text_top, HEART_COLOR, w=6)
-        draw_metric_text(p, str(self._steps) if self._steps else "--", 72, text_top, STEP_COLOR, w=6)
-        draw_metric_text(p, str(self._kcal) if self._kcal else "--", 119, text_top, KCAL_COLOR, w=6)
+        draw_metric_text(p, str(self._steps) if self._steps is not None else "--", 72, text_top, STEP_COLOR, w=6)
+        draw_metric_text(p, str(self._kcal) if self._kcal is not None else "--", 119, text_top, KCAL_COLOR, w=6)
         draw_metric_text(p, sleep_text, 166, text_top, SLEEP_COLOR, w=6)
         p.end()
+        if self.pending is not None:
+            self.paint_ms = (time.perf_counter() - self.pending) * 1000
+            self.pending = None
 
 
 class PositionDialog(QWidget):
@@ -526,8 +605,8 @@ class PositionDialog(QWidget):
         self._yspin.valueChanged.connect(self._on_spin)
 
         hint = QLabel(
-            "拖动滑块或直接输入坐标，均可实时预览；原点为主屏左上角（逻辑像素）。\n"
-            "可输入负值或超大数值，把组件放到任意位置；保存后开机自启仍生效。"
+            "拖动滑块或输入坐标即可预览。主屏左上角为原点。\n"
+            "坐标可为负数，单位为逻辑像素。保存后开机仍生效。"
         )
         hint.setWordWrap(True)
 
@@ -722,22 +801,62 @@ def main() -> None:
     bubble.show()
 
     tray = QSystemTrayIcon(tray_icon(), app)
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(INI_PATH, encoding="utf-8")
+    target = parser.get("watch", "name", fallback="")
+    poller = Poller(target)
     menu = QMenu()
+    info = menu.addAction("正在同步…")
+    info.setEnabled(False)
+    menu.addAction("立即同步", poller.request_refresh)
+    devices = menu.addMenu("心率广播 · 选择手表")
+    nearby = []
+
+    def choose(name):
+        nonlocal target
+        target = name
+        settings = configparser.ConfigParser(interpolation=None)
+        settings.read(INI_PATH, encoding="utf-8")
+        settings["watch"] = {"name": name}
+        with INI_PATH.open("w", encoding="utf-8") as fh:
+            settings.write(fh)
+        poller.select(name)
+
+    def list_watches(names):
+        nearby[:] = names
+
+    def device_menu():
+        devices.clear()
+        devices.addAction("手表设置 → 运动设置 → 心率广播").setEnabled(False)
+        if target and target != "off":
+            devices.addAction("已选 " + target).setEnabled(False)
+        for name in nearby:
+            devices.addAction(name, lambda checked=False, device=name: choose(device))
+        devices.addAction("重新搜索", lambda: poller.select(target if target != "off" else ""))
+        devices.addAction("关闭蓝牙接收", lambda: choose("off"))
+
+    def update_info():
+        info.setText(bubble.tip + "\n绿点为直连，橙点为云端心率、延迟或异常")
+
+    devices.aboutToShow.connect(device_menu)
+    menu.aboutToShow.connect(update_info)
+    poller.found.connect(list_watches)
+    menu.addSeparator()
     menu.addAction("调整组件位置…", lambda: open_position_dialog(bubble))
     menu.addAction("复位到任务栏", bubble.reset_to_taskbar)
     menu.addAction("显示 / 隐藏悬浮窗", bubble.toggle)
     menu.addSeparator()
     menu.addAction("退出", app.quit)
     tray.setContextMenu(menu)
-    tray.setToolTip("心率 / 步数 / 睡眠小组件")
+    tray.setToolTip(bubble.tip)
+    bubble.tooltip.connect(tray.setToolTip)
     tray.show()
 
-    poller = Poller()
-    # Poller runs an asyncio loop (no Qt event loop), so a queued cross-thread
-    # signal would never be delivered; call the slot directly (it only sets a flag).
-    bubble.clicked.connect(poller.request_refresh, Qt.DirectConnection)
+    bubble.clicked.connect(poller.request_refresh)
     poller.updated.connect(bubble.set_values)
-    poller.failed.connect(lambda msg: print(f"[widget] {msg}", file=sys.stderr))
+    poller.pulse.connect(bubble.on_heart)
+    poller.radio.connect(bubble.on_radio)
+    poller.status.connect(bubble.on_status)
     app.aboutToQuit.connect(poller.stop)
     poller.start()
 

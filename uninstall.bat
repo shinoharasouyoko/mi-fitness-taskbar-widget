@@ -1,26 +1,21 @@
 @echo off
-chcp 65001 >nul
 setlocal EnableExtensions
 title Mi Fitness taskbar widget - uninstall
-
+if not defined LOCALAPPDATA exit /b 1
+if not defined APPDATA exit /b 1
 set "APP=%LOCALAPPDATA%\MiFitnessTaskbarWidget"
 set "AUTOSTART=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\MiFitnessTaskbarWidget.bat"
-
-echo Stopping widget ...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*MiFitnessTaskbarWidget*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-
-if exist "%AUTOSTART%" del /F /Q "%AUTOSTART%"
-echo Removed autostart entry.
-
-choice /c YN /m "Also delete the installed files and local database? [Y/N] "
-if errorlevel 2 goto keepdata
-if exist "%APP%" rmdir /S /Q "%APP%"
-echo Removed install folder.
-goto done
-
-:keepdata
-echo Kept install folder; you can delete it manually later.
-
+echo Exit the widget using its tray menu before continuing.
+choice /m "Remove the widget autostart entry"
+if errorlevel 2 exit /b 0
+if exist "%AUTOSTART%" del /Q "%AUTOSTART%"
+if not exist "%APP%\widget.py" goto done
+if not exist "%APP%\login_helper.py" goto done
+echo This folder also contains your local widget settings: "%APP%"
+choice /m "Delete this installation folder and its contents"
+if errorlevel 2 goto done
+rmdir /S /Q "%APP%"
+if exist "%APP%\" echo Some files could not be removed. Exit the widget and try again.
 :done
-echo Your Mi Fitness data stays in the upstream app data folder; uninstall does not touch it.
+echo Upstream account credentials and health data are unchanged.
 pause

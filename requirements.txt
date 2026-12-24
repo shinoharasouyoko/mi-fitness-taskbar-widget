@@ -1,2 +1,5 @@
-PySide6-Essentials>=6.6
-pywin32>=305
+# Windows x64, Python 3.11-3.13. Upstream v0.6.5.
+mi-fitness-mcp[all] @ https://codeload.github.com/HUAYUE1024/mi-fitness-mcp-cn/zip/772b9d192415e072e42076c23a7508d15637386e#sha256=7675c38303dda392a7b654bf44fae389d7b2dfbfd2b4440df439f484a7cbcf8f
+PySide6-Essentials==6.12.1
+pywin32==312
+bleak==2.1.1

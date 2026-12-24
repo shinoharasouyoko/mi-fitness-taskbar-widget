@@ -9,3 +9,22 @@ widget.ini
 preview*.png
 .DS_Store
 Thumbs.db
+
+# Local logins, state, caches and packaging output
+.env
+.env.*
+*.db-*
+*.sqlite*
+*.ini
+*.bak
+*.pem
+*.key
+*.pfx
+*cookie*
+*token*
+*credential*
+*secret*
+*.zip
+dist/
+build/
+mi-fitness-mcp-cn/
