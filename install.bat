@@ -33,11 +33,11 @@ set "VPY=%VENV%\Scripts\python.exe"
 if not exist "%VPY%" %PY% -m venv "%VENV%" || goto fail
 "%VPY%" -m pip install --disable-pip-version-check -r "%HERE%requirements.txt" || goto fail
 "%VPY%" -m pip check || goto fail
-for %%F in (widget.py watch_data.py login.bat login_helper.py) do (
+for %%F in (widget.py watch_data.py widget_account.py login.bat login_helper.py) do (
   copy /Y "%HERE%%%F" "%APP%\%%F" >nul || goto fail
 )
 pushd "%APP%" || goto fail
-"%VPY%" -B -c "import widget,watch_data,bleak,login_helper,mi_fitness_mcp.main" || goto fail
+"%VPY%" -B -c "import widget,watch_data,widget_account,bleak,login_helper,mi_fitness_mcp.main" || goto fail
 popd
 > "%AUTOSTART%" echo @echo off
 >> "%AUTOSTART%" echo start "" "%VENV%\Scripts\pythonw.exe" "%APP%\widget.py"
@@ -45,8 +45,8 @@ if errorlevel 1 goto fail
 echo Installed successfully.
 if /i "%~1"=="--check" exit /b 0
 start "" "%VENV%\Scripts\pythonw.exe" "%APP%\widget.py"
-start "" "%VENV%\Scripts\pythonw.exe" "%APP%\login_helper.py"
-echo On first launch, use your own Mi Fitness account to sign in.
+start "" "%VENV%\Scripts\pythonw.exe" "%APP%\login_helper.py" --if-needed
+echo Scan the QR code, then choose to use the key in this browser.
 pause
 exit /b 0
 :fail

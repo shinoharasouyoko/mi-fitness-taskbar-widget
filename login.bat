@@ -1,10 +1,17 @@
 @echo off
-chcp 65001 >nul
+setlocal EnableExtensions DisableDelayedExpansion
 title Mi Fitness - QR login
-echo Opening the QR login page.
-echo A browser tab will open; scan the QR code with the Mi Fitness app.
-echo The temporary login server has no console window and closes itself
-echo as soon as login succeeds. You can close this window at any time -
-echo the taskbar widget refreshes independently of the login server.
-echo.
-start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0login_helper.py"
+if not defined LOCALAPPDATA goto missing
+set "APP=%LOCALAPPDATA%\MiFitnessTaskbarWidget"
+set "PYW=%APP%\.venv\Scripts\pythonw.exe"
+if not exist "%PYW%" goto missing
+if not exist "%APP%\login_helper.py" goto missing
+if not exist "%APP%\widget_account.py" goto missing
+echo Opening Mi Fitness. After scanning, choose to use the key in this browser.
+start "" /D "%APP%" "%PYW%" "%APP%\login_helper.py"
+exit /b %errorlevel%
+
+:missing
+echo Mi Fitness login files are missing. Run install.bat in the extracted folder.
+pause
+exit /b 1

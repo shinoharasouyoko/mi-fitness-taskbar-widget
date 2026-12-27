@@ -25,8 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-from mi_fitness_mcp.auth import load_mi_fitness_token
-from mi_fitness_mcp.config import load_config
+from widget_account import MultipleAccounts, widget_account
 from watch_data import Metrics, aggregate, read_hr
 
 
@@ -256,20 +255,30 @@ class Poller(QThread):
         while True:
             adapter = None
             try:
-                uid, token = await asyncio.to_thread(load_mi_fitness_token)
-                if not uid or not token:
+                account = await asyncio.to_thread(widget_account)
+                if not account:
                     self.status.emit("请运行 login.bat 登录")
-                    await asyncio.sleep(30)
+                    self.refresh.clear()
+                    try:
+                        await asyncio.wait_for(self.refresh.wait(), 5)
+                    except TimeoutError:
+                        pass
                     continue
-                adapter = MiFitnessCloudAdapter(user_id=uid, pass_token=token,
-                                                region=load_config().region)
+                adapter = MiFitnessCloudAdapter(user_id=account.user_id, pass_token=account.token,
+                                                region=account.region)
                 if not await adapter.connect():
                     raise ConnectionError
                 delay = 5
                 records = {}
                 due = {}
                 day = None
+                recheck = time.monotonic() + 30
                 while True:
+                    if time.monotonic() >= recheck:
+                        if await asyncio.to_thread(widget_account) != account:
+                            self.updated.emit(Metrics(datetime.now().date()), time.perf_counter())
+                            break
+                        recheck = time.monotonic() + 30
                     manual = self.refresh.is_set()
                     self.refresh.clear()
                     now = datetime.now().date()
@@ -313,6 +322,10 @@ class Poller(QThread):
                                                max(0.05, deadline - time.monotonic()))
                     except TimeoutError:
                         pass
+            except MultipleAccounts:
+                self.updated.emit(Metrics(datetime.now().date()), time.perf_counter())
+                self.status.emit("检测到多个扫码账号，请在接入页确认使用的账号")
+                await asyncio.sleep(5)
             except Exception as exc:
                 self.status.emit("云同步失败，重试中 " + type(exc).__name__)
                 await asyncio.sleep(delay)
